@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Deployer version
-VERSION=1.0.1
+VERSION=1.1.0
 
 ## UI Constants
 YELLOW=🟨
@@ -18,9 +18,11 @@ SLUG=${INPUT_SLUG:-}
 SVN_USERNAME=${INPUT_USERNAME:-}
 SVN_PASSWORD=${INPUT_PASSWORD:-}
 TAG=${INPUT_TAG:-}
-TAG=${TAG#v} # WordPress.org versions have no "v" prefix
+TAG=${TAG#[vV]} # WordPress.org versions have no "v" prefix
 ASSETS_FOLDER=${INPUT_ASSETS_FOLDER:-}
 DRY_RUN=${INPUT_DRY_RUN:-}
+OVERWRITE_TAG=${INPUT_OVERWRITE_TAG:-}
+TARGETS=${INPUT_TARGETS:-}
 COMMIT_MESSAGE=${INPUT_COMMIT_MESSAGE:-Plugin Update from GitHub actions}
 WORKSPACE=${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}
 
@@ -50,18 +52,49 @@ isPlugin() {
     [[ -f "$1/readme.txt" ]] || grep -qs "Plugin Name:" "$1"/*.php
 }
 
-# writeExcludeFile lists the paths that must never be published, plus the user ones
-writeExcludeFile() {
+# splitList prints the trimmed, non-empty entries of a comma or newline separated list
+splitList() {
     local entries entry
-    printf '%s\n' .git .github .gitignore .env > "$EXCLUDE_FILE"
-    IFS=',' read -ra entries <<< "${EXCLUDE//$'\n'/,}"
+    IFS=',' read -ra entries <<< "${1//$'\n'/,}"
     for entry in "${entries[@]}"; do
         entry="${entry#"${entry%%[![:space:]]*}"}"
         entry="${entry%"${entry##*[![:space:]]}"}"
         if [[ -n "$entry" ]]; then
-            printf '%s\n' "$entry" >> "$EXCLUDE_FILE"
+            printf '%s\n' "$entry"
         fi
     done
+}
+
+# writeExcludeFile lists the paths that must never be published, plus the user ones
+writeExcludeFile() {
+    printf '%s\n' .git .github .gitignore .env > "$EXCLUDE_FILE"
+    splitList "$EXCLUDE" >> "$EXCLUDE_FILE"
+}
+
+# parseTargets sets DEPLOY_TRUNK, DEPLOY_TAG and DEPLOY_ASSETS from the targets input
+parseTargets() {
+    local target
+    DEPLOY_TRUNK=false DEPLOY_TAG=false DEPLOY_ASSETS=false
+    if [[ -z "$TARGETS" ]]; then
+        DEPLOY_TRUNK=true
+        [[ -z "$TAG" ]] || DEPLOY_TAG=true
+        [[ -z "$ASSETS_FOLDER" ]] || DEPLOY_ASSETS=true
+        return
+    fi
+    while IFS= read -r target; do
+        case "${target,,}" in
+            trunk) DEPLOY_TRUNK=true ;;
+            tag) DEPLOY_TAG=true ;;
+            assets) DEPLOY_ASSETS=true ;;
+            *) fail "unknown target '$target' (use trunk, tag or assets)" ;;
+        esac
+    done < <(splitList "$TARGETS")
+    [[ "$DEPLOY_TRUNK$DEPLOY_TAG$DEPLOY_ASSETS" == *true* ]] || fail "targets selects nothing: '$TARGETS'"
+    [[ "$DEPLOY_TAG" == false || -n "$TAG" ]] || fail "targets includes tag but tag is empty"
+    if [[ "$DEPLOY_ASSETS" == true && -z "$ASSETS_FOLDER" ]]; then
+        logLine "$YELLOW targets includes assets but assets_folder is empty; skipping assets"
+        DEPLOY_ASSETS=false
+    fi
 }
 
 # syncFolder mirrors a source folder into a SVN folder
@@ -122,12 +155,19 @@ case "${DRY_RUN,,}" in
     false|"") DRY_RUN=false ;;
     *) fail "dry_run must be true, false or empty" ;;
 esac
+case "${OVERWRITE_TAG,,}" in
+    true) OVERWRITE_TAG=true ;;
+    false|"") OVERWRITE_TAG=false ;;
+    *) fail "overwrite_tag must be true, false or empty" ;;
+esac
 [[ "$SLUG" =~ ^[a-z0-9-]+$ ]] || fail "slug is missing or invalid: '$SLUG'"
 if [[ -n "$TAG" && ! "$TAG" =~ ^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$ ]]; then
     fail "tag is invalid: '$TAG' (expected a version like 1.2.3)"
 fi
+parseTargets
+logLine "$BLUE Targets: trunk=$DEPLOY_TRUNK tag=$DEPLOY_TAG assets=$DEPLOY_ASSETS"
 SOURCE=$(workspacePath "$PLUGIN_FOLDER")
-isPlugin "$SOURCE" || fail "No plugin found in $SOURCE (readme.txt or a PHP file with a 'Plugin Name:' header)"
+[[ "$DEPLOY_TRUNK$DEPLOY_TAG" != *true* ]] || isPlugin "$SOURCE" || fail "No plugin found in $SOURCE (readme.txt or a PHP file with a 'Plugin Name:' header)"
 
 if [[ "$DRY_RUN" == true ]]; then
     logLine "$YELLOW RUNNING IN DRY RUN MODE"
@@ -143,20 +183,26 @@ writeExcludeFile
 logLine "$BLUE Checking out .org repository..."
 svn checkout -q --non-interactive --depth immediates "$SVN_URL" "$SVN_DIR"
 cd "$SVN_DIR"
-svn update -q --non-interactive --set-depth infinity assets
-svn update -q --non-interactive --set-depth infinity trunk
-svn update -q --non-interactive --set-depth immediates tags
+# only the selected folders are downloaded
+[[ "$DEPLOY_ASSETS" == false ]] || svn update -q --non-interactive --set-depth infinity assets
+[[ "$DEPLOY_TRUNK" == false ]] || svn update -q --non-interactive --set-depth infinity trunk
+[[ "$DEPLOY_TAG" == false ]] || svn update -q --non-interactive --set-depth immediates tags
 logLine "$GREEN svn checkout completed."
 
-if [[ -n "$TAG" && -e "tags/$TAG" ]]; then
-    fail "$SLUG version $TAG already exists"
+TAG_EXISTS=false
+if [[ "$DEPLOY_TAG" == true && -e "tags/$TAG" ]]; then
+    [[ "$OVERWRITE_TAG" == true ]] || fail "$SLUG version $TAG already exists (set overwrite_tag: true to republish it)"
+    TAG_EXISTS=true
+    svn update -q --non-interactive --set-depth infinity "tags/$TAG"
 fi
 
-logLine "$BLUE Copying files from $SOURCE to trunk/ ..."
-syncFolder "$SOURCE" trunk/
-logLine "$GREEN rsync for trunk/ completed"
+if [[ "$DEPLOY_TRUNK" == true ]]; then
+    logLine "$BLUE Copying files from $SOURCE to trunk/ ..."
+    syncFolder "$SOURCE" trunk/
+    logLine "$GREEN rsync for trunk/ completed"
+fi
 
-if [[ -n "$ASSETS_FOLDER" ]]; then
+if [[ "$DEPLOY_ASSETS" == true ]]; then
     ASSETS_SOURCE=$(workspacePath "$ASSETS_FOLDER")
     if [[ -d "$ASSETS_SOURCE" && -n "$(ls -A "$ASSETS_SOURCE")" ]]; then
         logLine "$BLUE Syncing assets directory $ASSETS_SOURCE to assets/ ..."
@@ -166,22 +212,39 @@ if [[ -n "$ASSETS_FOLDER" ]]; then
     fi
 fi
 
+# a tag is copied from trunk when trunk is deployed too, otherwise built from the plugin folder
+if [[ "$TAG_EXISTS" == true ]]; then
+    logLine "$YELLOW Overwriting existing tags/$TAG ..."
+    syncFolder "$SOURCE" "tags/$TAG/"
+elif [[ "$DEPLOY_TAG" == true && "$DEPLOY_TRUNK" == false ]]; then
+    logLine "$BLUE Copying files from $SOURCE to tags/$TAG ..."
+    mkdir "tags/$TAG"
+    syncFolder "$SOURCE" "tags/$TAG/"
+fi
+
 logLine "$BLUE Staging changes ..."
 svnStage
 
-if [[ -n "$TAG" ]]; then
+if [[ "$DEPLOY_TAG" == true && "$DEPLOY_TRUNK" == true && "$TAG_EXISTS" == false ]]; then
     logLine "$BLUE Copying trunk to tags/$TAG ..."
     svn cp trunk "tags/$TAG"
 fi
 
-logLine "$PURPLE List trunk content"
-find trunk
+if [[ "$DEPLOY_TRUNK" == true ]]; then
+    logLine "$PURPLE List trunk content"
+    find trunk
+fi
 
 logLine "$PURPLE Running svn status:"
 svn status
 
 logLine "$PURPLE Running svn diff ..."
 svn diff
+
+if [[ -z "$(svn status -q)" ]]; then
+    logLine "$GREEN Nothing changed in trunk, assets or tags; skipping commit."
+    exit 0
+fi
 
 if [[ "$DRY_RUN" == true ]]; then
     logLine "$BLUE Dry run: Files not committed."

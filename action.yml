@@ -23,7 +23,13 @@ inputs:
     description: "SVN Password"
     required: false  
   tag: 
-    description: "Tag to be used in the tags folder. It must not exist yet. A leading v is removed. When not provided, a tag is not created and only the trunk is folder updated."
+    description: "Tag to be used in the tags folder. It must not exist yet, unless overwrite_tag is true. A leading v or V is removed. When not provided, a tag is not created and only the trunk folder is updated."
+    required: false
+  overwrite_tag:
+    description: "Use true to republish a tag that already exists on WordPress.org: its files are replaced with the plugin folder content. False or empty fails when the tag exists."
+    required: false
+  targets:
+    description: "Comma separated list of what to deploy: trunk, tag, assets. Empty deploys trunk, plus the tag and assets when tag and assets_folder are set."
     required: false
   assets_folder:
     description: "GitHub repository folder where the assets are located. If not provided, the assets folder is not updated."
